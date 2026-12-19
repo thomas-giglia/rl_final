@@ -157,6 +157,40 @@ def generate_sequences(rng, subset, L, n_tracks):
     return np.array([_one_sequence(rng, subset, L + RUNOUT) for _ in range(n_tracks)])
 
 
+LOOP_RUNOUT = 10   # copies of the first tiles placed after the finish of a looping track
+
+
+def _crosses(seq):
+    """True if the centre line of a tile sequence comes close to itself."""
+    pts, ss, p, psi, s0 = [], [], np.zeros(2), 0.0, 0.0
+    for t in seq:
+        c, s = np.cos(psi), np.sin(psi)
+        pts.append(p + _rot(TILE["pts"][t], c, s))
+        ss.append(s0 + TILE["pts_s"][t])
+        ex = TILE["exit"][t]
+        p = p + np.array([c * ex[0] - s * ex[1], s * ex[0] + c * ex[1]])
+        psi += ex[2]
+        s0 += TILE["length"][t]
+    P, S = np.concatenate(pts), np.concatenate(ss)
+    d2 = ((P[:, None] - P[None]) ** 2).sum(-1)
+    return bool(((d2 < SEP ** 2) & (np.abs(S[:, None] - S[None]) > GAP)).any())
+
+
+def generate_loop_sequences(rng, subset, L, n_tracks):
+    """
+    Tracks for multi-lap tests. After the finish come copies of the first
+    LOOP_RUNOUT tiles, so when the car crosses the finish line and is moved
+    back to the start, everything its rays saw before the move is still there.
+    """
+    out = []
+    while len(out) < n_tracks:
+        seq = _one_sequence(rng, subset, L)
+        full = seq + seq[:LOOP_RUNOUT]
+        if not _crosses(full):
+            out.append(full)
+    return np.array(out)
+
+
 def build_tracks(seqs, L):
     """Geometry for a batch of tracks (all the same length)."""
     seqs = np.asarray(seqs)
@@ -206,7 +240,7 @@ class VecEnv:
     so learners should bootstrap from the final observation (`final_obs`).
     """
 
-    def __init__(self, n, seed, pool, picker, v0_range=(0.0, 0.0), stats=False):
+    def __init__(self, n, seed, pool, picker, v0_range=(0.0, 0.0), stats=False, laps=1):
         self.n, self.rng = n, np.random.default_rng(seed)
         self.pool, self.picker, self.v0_range = pool, picker, v0_range
         z = lambda: np.zeros(n)
@@ -217,7 +251,9 @@ class VecEnv:
         self.i, self.t, self.best_t = (np.zeros(n, int) for _ in range(3))
         self.contacts, self.active = np.zeros(n, int), np.ones(n, bool)
         self.ray_dir = np.radians(RAY_DEG)
-        self.stats = stats
+        self.stats, self.laps = stats, laps
+        self.lap, self.lap_start = np.zeros(n, int), np.zeros(n, int)
+        self.lap_times, self.lap_contacts = np.zeros((n, laps)), np.zeros((n, laps))
         if stats:
             self.tile_contacts, self.tile_entries = np.zeros(N_TYPES), np.zeros(N_TYPES)
             self.pair_contacts = np.zeros((N_TYPES, N_TYPES))
@@ -295,6 +331,8 @@ class VecEnv:
         self.prev[ids] = 0
         self.s[ids] = self.prog[ids] = self.best[ids] = 0
         self.t[ids] = self.best_t[ids] = self.contacts[ids] = 0
+        self.lap[ids] = self.lap_start[ids] = 0
+        self.lap_times[ids] = self.lap_contacts[ids] = 0
         if self.stats:
             np.add.at(self.tile_entries, P["type"][tr, 0], 1)
 
@@ -343,6 +381,25 @@ class VecEnv:
         self.prog = prog
         self.t += 1
         self.contacts += contact & self.active
+        self.lap_contacts[np.arange(self.n), self.lap] += contact & self.active
+        if self.laps > 1:
+            # lap finished but more to go: move the car back to the start, keeping
+            # its speed and its position and heading relative to the track
+            cross = (prog >= P["finish"][tr]) & (self.lap < self.laps - 1) & (self.i >= P["L"])
+            if cross.any():
+                ids = np.flatnonzero(cross)
+                tri, io = tr[ids], self.i[ids]
+                inew = io - P["L"]
+                self.lap_times[ids, self.lap[ids]] = (self.t[ids] - self.lap_start[ids]) * DT
+                x, y = self._global(tri, inew, s[ids], lat[ids])
+                self.x[ids], self.y[ids] = x, y
+                self.psi[ids] += P["psi0"][tri, inew] - P["psi0"][tri, io]
+                self.i[ids] = inew
+                prog[ids] -= P["finish"][tri]
+                self.prog[ids] = prog[ids]
+                self.best[ids] -= P["finish"][tri]
+                self.lap[ids] += 1
+                self.lap_start[ids] = self.t[ids]
         better = prog > self.best + STALL_DIST
         self.best = np.where(better, prog, self.best)
         self.best_t = np.where(better, self.t, self.best_t)
@@ -359,21 +416,26 @@ class VecEnv:
             hp = hit & (self.i > 0)
             np.add.at(self.pair_contacts, (pty[hp], ty[hp]), 1)
 
-        finished = prog >= P["finish"][tr]
-        done = finished | (self.t - self.best_t > STALL_STEPS) | (self.t >= P["cap"][tr])
+        finished = (prog >= P["finish"][tr]) & (self.lap == self.laps - 1)
+        if finished.any() and self.laps > 1:
+            f = np.flatnonzero(finished)
+            self.lap_times[f, self.laps - 1] = (self.t[f] - self.lap_start[f]) * DT
+        done = finished | (self.t - self.best_t > STALL_STEPS) | (self.t >= P["cap"][tr] * self.laps)
         info = {}
         obs = self.observe()
         if done.any():
             ids = np.flatnonzero(done)
             info = dict(ids=ids, final_obs=obs[ids], finished=finished[ids], tracks=tr[ids].copy(),
                         steps=self.t[ids].copy(), contacts=self.contacts[ids].copy(),
-                        progress=np.minimum(prog[ids] / P["finish"][tr[ids]], 1.0))
+                        progress=np.minimum(prog[ids] / P["finish"][tr[ids]], 1.0),
+                        laps_done=self.lap[ids] + finished[ids],
+                        lap_times=self.lap_times[ids].copy(), lap_contacts=self.lap_contacts[ids].copy())
             self.reset(ids)
             obs[ids] = self.observe()[ids]
         return obs, reward, done, info
 
 
-def drive_tracks(act_fn, pool, tracks, n_envs=64, v0=0.0, stats=False):
+def drive_tracks(act_fn, pool, tracks, n_envs=64, v0=0.0, stats=False, laps=1):
     """
     Drives each listed track once with the policy act_fn(obs, env) -> actions.
     Returns per-track arrays (in the order of `tracks`) and, with stats=True,
@@ -392,10 +454,11 @@ def drive_tracks(act_fn, pool, tracks, n_envs=64, v0=0.0, stats=False):
         return np.where(out >= 0, tracks[np.maximum(out, 0)], tracks[0])
 
     n_envs = min(n_envs, len(tracks))
-    env = VecEnv(n_envs, 0, pool, picker, (v0, v0), stats)
+    env = VecEnv(n_envs, 0, pool, picker, (v0, v0), stats, laps)
     slot = picker.last.copy()
     env.active = slot >= 0
-    res = {k: np.zeros(len(tracks)) for k in ("finished", "steps", "contacts", "progress")}
+    res = {k: np.zeros(len(tracks)) for k in ("finished", "steps", "contacts", "progress", "laps_done")}
+    res["lap_times"], res["lap_contacts"] = np.zeros((len(tracks), laps)), np.zeros((len(tracks), laps))
     obs = env.observe()
     while (slot >= 0).any():
         obs, _, done, info = env.step(act_fn(obs, env))
